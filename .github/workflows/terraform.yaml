@@ -1,0 +1,619 @@
+# 1 つのスタックの plan、apply、実環境テスト。ほかのワークフローから呼び出して使う。
+#
+# - plan:  読み取り専用の ID（環境 plan）で差分を作り、plan の検査を通す
+# - apply: スタック用の ID（環境 = ID の名前）で plan を作り直し、同じ検査を通してから適用する
+# - spec:  読み取り専用の ID で、デプロイ後の Azure を直接読んで仕様を確かめる
+# - detach: 管理と接続のスタックだけ。部品や切り替え項目を外すとき、apply の前に、使っている側（ポリシーと払い出し）
+#           が手放す（docs/adr/ADR-0047-detach-before-removal.md）。変更用の ID は、このワークフローだけを信頼する
+#
+# 申請で変わるスタック（チーム、払い出し、予約の購入）は、PR のほかでは、ブランチの最新の内容で実行する
+# （下の CHECKOUT_REF）。
+#
+# Azure へのサインインは OIDC。シークレットは使わない。
+name: Terraform
+
+on:
+  workflow_call:
+    inputs:
+      stack:
+        description: スタックの名前（stacks/ の下のディレクトリ名）
+        type: string
+        required: true
+      instance:
+        description: 払い出しの名前（払い出しと、予約の購入のスタックだけ）。state と plan を、払い出しごとに分ける
+        type: string
+        default: ""
+      identity:
+        description: apply に使う CI 用の ID の名前。GitHub の環境の名前と同じ
+        type: string
+        required: true
+      mode:
+        description: plan（差分を表示するだけ）、apply、destroy のどれか
+        type: string
+        default: plan
+      remediate:
+        description: true のとき、apply のあとに、ポリシーの修復タスクを実行する（本番の階層のポリシーのスタック用）。定期実行では毎回
+        type: boolean
+        default: false
+      release:
+        description: ポータルの配布物の名前（ポータルのスタックだけ）。apply の前に、同じ実行で作った配布物（アーティファクト release）をストレージに置く
+        type: string
+        default: ""
+    outputs:
+      changed:
+        # 差分がなければ、空にする。払い出しごとに呼ぶとき、呼んだ側に見えるのは、値を入れた最後の 1 つだけ。
+        # false を入れると、差分のあった払い出しの true を、後から終わった払い出しが消してしまう。
+        description: デプロイ済みのスタックに、設定と実環境の差分があったとき true。なければ空
+        value: ${{ jobs.plan.outputs.changes == 'true' && jobs.plan.outputs.deployed == 'true' && 'true' || '' }}
+
+permissions: {}
+
+env:
+  TF_IN_AUTOMATION: "1"
+  TF_INPUT: "0"
+  CHECKPOINT_DISABLE: "1"
+  STACK: ${{ inputs.stack }}
+  # 申請で変わるスタック（基盤と払い出しの両方のパイプラインが適用するもの）は、
+  # いつもブランチの最新の内容で扱う（PR では、PR の内容）。
+  # 実行が始まったあとにマージされた申請を、起動したときの古い定義で巻き戻さないため。
+  # ほかのスタックは、ワークフローを起動したコミット（空にすると、そうなる）。
+  CHECKOUT_REF: >-
+    ${{ contains(fromJSON('["entra", "landing-zones", "purchases"]'), inputs.stack)
+    && github.event_name != 'pull_request' && github.ref || '' }}
+  INSTANCE: ${{ inputs.instance }}
+  MODE: ${{ inputs.mode }}
+  # 払い出しと、予約の購入のスタックだけが読む（ほかのスタックには、この変数がない）。
+  TF_VAR_name: ${{ inputs.instance }}
+  # ポータルのスタックだけが読む。
+  TF_VAR_release: ${{ inputs.release }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: plan
+    permissions:
+      contents: read # リポジトリを読む
+      id-token: write # Azure へ OIDC でサインインする
+    outputs:
+      changes: ${{ steps.plan.outputs.changes }}
+      deployed: ${{ steps.state.outputs.deployed }}
+      platform_deployed: ${{ steps.platform.outputs.deployed }}
+      client_id: ${{ steps.identity.outputs.client_id }}
+      detach_policy: ${{ steps.detach-policy.outputs.needed }}
+      detach_landing_zones: ${{ steps.detach-landing-zones.outputs.needed }}
+      amba_cleanup: ${{ steps.amba-cleanup.outputs.needed }}
+      vm_monitoring_cleanup: ${{ steps.vm-monitoring-cleanup.outputs.needed }}
+      leftovers: ${{ steps.leftovers.outputs.needed }}
+      unread: ${{ steps.data.outputs.unread }}
+      governance_client_id: ${{ steps.detach-identities.outputs.governance }}
+      vending_client_id: ${{ steps.detach-identities.outputs.vending }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Set up tools
+        uses: $/.github/actions/setup
+
+      - name: Sign-in settings
+        run: uv run alzkit ci env >> "$GITHUB_ENV"
+
+      # apply 用の ID のクライアント ID は秘密ではない。命名規則で探して、apply のジョブへ渡す。
+      - name: Find the identity for apply
+        id: identity
+        env:
+          IDENTITY: ${{ inputs.identity }}
+        run: echo "client_id=$(uv run alzkit ci client-id "$IDENTITY")" >> "$GITHUB_OUTPUT"
+
+      # state がまだないとき、terraform init は空の state を書き込もうとする。
+      # この ID は state を書けないので、そのときは手元の空の state から plan を作る。
+      - name: Init
+        id: state
+        working-directory: stacks/${{ inputs.stack }}
+        run: |
+          exists="$(uv run alzkit ci state-exists "$STACK" --instance "$INSTANCE")"
+          if [ "$exists" = true ]; then
+            uv run alzkit ci backend "$STACK" --instance "$INSTANCE" > "$RUNNER_TEMP/backend.hcl"
+            init=(terraform init -backend-config="$RUNNER_TEMP/backend.hcl")
+          else
+            printf 'terraform {\n  backend "local" {}\n}\n' > backend_override.tf
+            init=(terraform init)
+          fi
+          # プロバイダーのダウンロードは、まれに通信で失敗する。Terraform は再試行しないので、時間を置いてやり直す。
+          "${init[@]}" || { sleep 30; "${init[@]}"; } || { sleep 60; "${init[@]}"; } || {
+            echo "::error title=${STACK} の init::terraform init が、3 回続けて失敗しました（プロバイダーのダウンロードか、state の置き場所の読み取り）。一時的なことが多いので、もう一度実行してください。"
+            exit 1
+          }
+          if [ "$exists" = true ] && [ "$(terraform state list | wc -l)" -gt 0 ]; then deployed=true; else deployed=false; fi
+          echo "deployed=$deployed" >> "$GITHUB_OUTPUT"
+
+      # 払い出しのスタックは、基盤にあるもの（適用除外の対象の割り当て、ハブ）を読む。基盤を削除しているあいだは、
+      # 読む相手がなく plan が失敗するので、その部分を飛ばす（stacks/landing-zones/variables.tf の platform_deployed）。
+      # apply のジョブの ID は、ほかのスタックの state を読めない。ここで読んだものを渡す。
+      - name: Platform deployed
+        id: platform
+        if: inputs.stack == 'landing-zones'
+        run: |
+          deployed="$(uv run alzkit ci platform-deployed)"
+          echo "TF_VAR_platform_deployed=$deployed" >> "$GITHUB_ENV"
+          echo "deployed=$deployed" >> "$GITHUB_OUTPUT"
+
+      # データの一式（Microsoft Fabric）と Databricks の一式の中は、この ID では読めない。設定だけを読む権限が
+      # どちらにもなく、読めるようにすると、PR のコードから、チームのデータまで読めるため（docs/adr/ADR-0054、ADR-0055）。
+      # もうある一式は、実環境を読まず、前の適用の控え（state）と比べる。実環境との違いは、apply のジョブが見る。
+      - name: Data service
+        id: data
+        if: inputs.stack == 'landing-zones'
+        working-directory: stacks/${{ inputs.stack }}
+        run: |
+          list="$(terraform state list 2> /dev/null || true)"
+          if grep -q '^module\.data\[' <<< "$list"; then
+            echo "TF_VAR_fabric_readable=false" >> "$GITHUB_ENV"
+            echo "unread=true" >> "$GITHUB_OUTPUT"
+          fi
+          # Databricks は、一式を作る前でも読めない。
+          echo "TF_VAR_databricks_readable=false" >> "$GITHUB_ENV"
+          if grep -q '^module\.databricks\[' <<< "$list"; then
+            echo "unread=true" >> "$GITHUB_OUTPUT"
+            terraform state pull | uv run alzkit databricks account "$INSTANCE" >> "$GITHUB_ENV"
+          fi
+
+      # この ID は state を読めるが書けない。ロックは取れないので取らない。
+      - name: Plan
+        id: plan
+        working-directory: stacks/${{ inputs.stack }}
+        env:
+          UNREAD: ${{ steps.data.outputs.unread }}
+        run: |
+          args=(-lock=false -out="$RUNNER_TEMP/tfplan" -detailed-exitcode)
+          if [ "$UNREAD" = true ]; then args+=(-refresh=false); fi
+          if [ "$MODE" = destroy ]; then args+=(-destroy); fi
+          set +e
+          # 落ちた理由を、ジョブの結果（注釈）にも書く。ポータルが、申請の画面に出す。
+          terraform plan "${args[@]}" 2> "$RUNNER_TEMP/plan.err"
+          code=$?
+          set -e
+          cat "$RUNNER_TEMP/plan.err" >&2
+          case "$code" in
+            0) echo "changes=false" >> "$GITHUB_OUTPUT" ;;
+            2) echo "changes=true" >> "$GITHUB_OUTPUT" ;;
+            *)
+              uv run alzkit ci annotate-terraform "$RUNNER_TEMP/plan.err" \
+                --title "${STACK}${INSTANCE:+ ${INSTANCE}} の plan" || true
+              exit "$code" ;;
+          esac
+          terraform show -json "$RUNNER_TEMP/tfplan" > "$RUNNER_TEMP/tfplan.json"
+          {
+            echo "### ${STACK} ${INSTANCE}: plan（${MODE}）"
+            echo '```'
+            terraform show -no-color "$RUNNER_TEMP/tfplan" | tail -c 900000
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ポータルの構成図は、ジョブの一覧で、このステップが動いたかを読んで「差分あり」を出す。名前を変えない。
+      - name: Differences found
+        if: steps.plan.outputs.changes == 'true' && steps.state.outputs.deployed == 'true'
+        run: echo "::notice::設定と実環境に差分があります。"
+
+      - name: Plan checks
+        run: |
+          args=(--plan-json "$RUNNER_TEMP/tfplan.json" --stack "$STACK" --instance "$INSTANCE")
+          if [ "$MODE" = destroy ]; then args+=(--destroy); fi
+          uv run pytest tests/plan "${args[@]}"
+
+      # 管理と接続のスタックだけ。部品や切り替え項目を外すとき、使っている側が先に手放すものを表示する。
+      # ポリシーは、外す割り当て（AMBA など）が作り直さないよう、management のスタックの前に止める。
+      # 何もなければ、下の detach のジョブは動かない。
+      - name: What the policies detach
+        id: detach-policy
+        if: (inputs.stack == 'management' || inputs.stack == 'connectivity') && inputs.mode != 'destroy'
+        run: uv run alzkit detach policy --dry-run --github-output
+
+      - name: What the landing zones detach
+        id: detach-landing-zones
+        if: inputs.stack == 'connectivity' && inputs.mode != 'destroy'
+        run: uv run alzkit detach landing-zones --dry-run --github-output
+
+      # 管理のスタックだけ。AMBA を無効にしたとき、ポリシーが作ったアラートのルールが残っていれば表示する。
+      # あれば、差分がなくても apply のジョブが動き、消す（ADR-0044）。
+      - name: What AMBA left behind
+        id: amba-cleanup
+        if: inputs.stack == 'management' && inputs.mode != 'destroy'
+        run: uv run alzkit amba cleanup --dry-run --github-output
+
+      - name: What VM monitoring left behind
+        id: vm-monitoring-cleanup
+        if: inputs.stack == 'management' && inputs.mode != 'destroy'
+        run: uv run alzkit vm-monitoring cleanup --dry-run --github-output
+
+      # 基盤の削除のときだけ。Terraform では消えないもの（Defender が残すもの、払い出しのタグ）が残っていれば表示する。
+      # あれば、差分がなくても apply のジョブが動き、消す（途中で止まった削除をやり直したとき）。
+      - name: What the destroy leaves behind
+        id: leftovers
+        if: inputs.mode == 'destroy'
+        run: uv run alzkit leftovers after "$STACK" --instance "$INSTANCE" --destroy --dry-run --github-output
+
+      - name: Find the identities for detach
+        id: detach-identities
+        if: steps.detach-policy.outputs.needed == 'true' || steps.detach-landing-zones.outputs.needed == 'true'
+        run: |
+          echo "governance=$(uv run alzkit ci client-id governance)" >> "$GITHUB_OUTPUT"
+          echo "vending=$(uv run alzkit ci client-id vending)" >> "$GITHUB_OUTPUT"
+
+  # 管理と接続のスタックだけ。部品を外す前に、それを使うものを、作った ID で手放す（docs/adr/ADR-0047）。
+  # ポリシーの効果を止めてから（governance。ポリシーのスタックと同じ ID）、払い出しが手放す（vending）。
+  detach-policy:
+    name: Detach (policy)
+    needs: plan
+    if: inputs.mode == 'apply' && needs.plan.outputs.detach_policy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: governance
+    permissions:
+      contents: read # リポジトリを読む
+      id-token: write # Azure へ OIDC でサインインする
+    env:
+      CLIENT_ID: ${{ needs.plan.outputs.governance_client_id }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Set up tools
+        uses: $/.github/actions/setup
+
+      - name: Sign-in settings
+        run: uv run alzkit ci env --client-id "$CLIENT_ID" >> "$GITHUB_ENV"
+
+      - name: Detach
+        run: uv run alzkit detach policy
+
+  detach-landing-zones:
+    name: Detach (landing-zones)
+    needs: [plan, detach-policy]
+    if: >-
+      !cancelled() && !failure() &&
+      inputs.mode == 'apply' && needs.plan.outputs.detach_landing_zones == 'true'
+    runs-on: ubuntu-24.04
+    # ポリシーの変更が行き渡るまで、VNet を DDoS 保護プランから外しても付け直される。最大 30 分待つ。
+    timeout-minutes: 60
+    environment: vending
+    permissions:
+      contents: read # リポジトリを読む
+      id-token: write # Azure へ OIDC でサインインする
+    env:
+      CLIENT_ID: ${{ needs.plan.outputs.vending_client_id }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Set up tools
+        uses: $/.github/actions/setup
+
+      - name: Sign-in settings
+        run: uv run alzkit ci env --client-id "$CLIENT_ID" >> "$GITHUB_ENV"
+
+      - name: Detach
+        run: uv run alzkit detach landing-zones
+
+  apply:
+    name: Apply
+    needs: [plan, detach-policy, detach-landing-zones]
+    # 定期実行では、差分がなくても修復のために動かす（空の plan の apply は何もしない）。
+    # データの一式のある払い出しも、plan のジョブでは実環境との違いが分からないので、いつも動かす。
+    # detach のジョブは、ふだんは動かない（飛ばされても進む。失敗したら止まる）。
+    if: >-
+      !cancelled() && !failure() &&
+      inputs.mode != 'plan' &&
+      (needs.plan.outputs.changes == 'true' || needs.plan.outputs.amba_cleanup == 'true' ||
+      needs.plan.outputs.vm_monitoring_cleanup == 'true' || needs.plan.outputs.leftovers == 'true' ||
+      needs.plan.outputs.unread == 'true' ||
+      (inputs.remediate && github.event_name == 'schedule'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    environment: ${{ inputs.identity }}
+    concurrency:
+      # 同じスタック（払い出しのスタックは、同じ払い出し）の変更は、同時に 1 つだけ。途中で止めない。
+      group: state-${{ inputs.stack }}${{ inputs.instance != '' && format('-{0}', inputs.instance) || '' }}
+      cancel-in-progress: false
+    permissions:
+      contents: read # リポジトリを読む
+      id-token: write # Azure へ OIDC でサインインする
+    env:
+      CLIENT_ID: ${{ needs.plan.outputs.client_id }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Set up tools
+        uses: $/.github/actions/setup
+
+      - name: Sign-in settings
+        run: uv run alzkit ci env --client-id "$CLIENT_ID" >> "$GITHUB_ENV"
+
+      - name: Init
+        working-directory: stacks/${{ inputs.stack }}
+        run: |
+          uv run alzkit ci backend "$STACK" --instance "$INSTANCE" > "$RUNNER_TEMP/backend.hcl"
+          init=(terraform init -backend-config="$RUNNER_TEMP/backend.hcl")
+          # プロバイダーのダウンロードは、まれに通信で失敗する。Terraform は再試行しないので、時間を置いてやり直す。
+          "${init[@]}" || { sleep 30; "${init[@]}"; } || { sleep 60; "${init[@]}"; } || {
+            echo "::error title=${STACK} の init::terraform init が、3 回続けて失敗しました（プロバイダーのダウンロードか、state の置き場所の読み取り）。一時的なことが多いので、もう一度実行してください。"
+            exit 1
+          }
+
+      # 基盤がないときの plan は、基盤を読む部分を飛ばしている（plan のジョブと同じ）。それを適用すると、
+      # 適用除外とファイアウォールのルールを消してしまうので、払い出しの削除のほかは適用しない。
+      - name: Platform deployed
+        if: inputs.stack == 'landing-zones'
+        env:
+          PLATFORM_DEPLOYED: ${{ needs.plan.outputs.platform_deployed }}
+        run: |
+          if [ "$PLATFORM_DEPLOYED" = false ] && [ "$MODE" != destroy ]; then
+            echo "::error::基盤がデプロイされていないので、払い出しは適用しない。基盤のデプロイの後にやり直す。"
+            exit 1
+          fi
+          echo "TF_VAR_platform_deployed=$PLATFORM_DEPLOYED" >> "$GITHUB_ENV"
+
+      # サブスクリプションを新しく作る払い出しは、作るところまでを先に適用し、作った ID の権限が効くのを
+      # 待ってから、残りを plan して適用する。作った直後に、同じ Terraform の実行で中に触ると、断られ（403）、
+      # 30 分やり直しても通らなかった（2026-12-25、実環境で確認。docs/design/DES-006-vending.md）。
+      - name: Create the subscription first
+        if: inputs.stack == 'landing-zones' && inputs.mode == 'apply'
+        working-directory: stacks/${{ inputs.stack }}
+        run: |
+          # none（新しく作らない）、create（これから作る）、created（もう作ってある）
+          step=$(uv run alzkit ci new-subscription "$INSTANCE")
+          if [ "$step" = create ]; then
+            set +e
+            uv run alzkit ci reapply -- terraform apply -auto-approve -lock-timeout=30m \
+              -target=azapi_resource_action.subscription -target=terraform_data.created \
+              2> "$RUNNER_TEMP/create.err"
+            code=$?
+            set -e
+            cat "$RUNNER_TEMP/create.err" >&2
+            if [ "$code" != 0 ]; then
+              uv run alzkit ci annotate-terraform "$RUNNER_TEMP/create.err" \
+                --title "${STACK} ${INSTANCE} のサブスクリプションの作成" || true
+              exit "$code"
+            fi
+            uv run alzkit ci new-subscription "$INSTANCE" --wait --settle
+          elif [ "$step" = created ]; then
+            uv run alzkit ci new-subscription "$INSTANCE" --wait
+          fi
+
+      # Databricks の一式。会社の Databricks のアカウントの管理者を決められるのは人だけなので、会社で初めて使うときは、
+      # ワークスペースまでを先に作り、人が画面で決めるのを待つ（最長 1 時間。docs/adr/ADR-0055-databricks-service.md）。
+      # 2 回目からは、確かめるだけで進む。一式がない払い出しでは、何もしない。
+      # ポータルは、このステップが動いているあいだ、申請の画面に手順を出す。名前を変えない。
+      - name: Set up Databricks first
+        if: inputs.stack == 'landing-zones'
+        working-directory: stacks/${{ inputs.stack }}
+        run: |
+          databricks() { terraform state pull | uv run alzkit databricks "$1" "$INSTANCE"; }
+          first() {
+            set +e
+            uv run alzkit ci reapply -- \
+              terraform apply -auto-approve -lock-timeout=30m -target="module.databricks[0].$1" 2> "$RUNNER_TEMP/create.err"
+            code=$?
+            set -e
+            cat "$RUNNER_TEMP/create.err" >&2
+            if [ "$code" != 0 ]; then
+              uv run alzkit ci annotate-terraform "$RUNNER_TEMP/create.err" \
+                --title "${STACK} ${INSTANCE} の Databricks の準備" || true
+              exit "$code"
+            fi
+          }
+          # none（一式がない）、first（通信の決まりを、まだ付けていない）、ready（付けてある）、remove（定義から外した）
+          step=$(databricks step)
+          if [ "$step" = none ]; then exit 0; fi
+          if [ "$MODE" = destroy ] || [ "$step" = remove ]; then databricks account >> "$GITHUB_ENV"; exit 0; fi
+          if [ "$step" = first ]; then first azapi_resource.workspace; fi
+          account=$(databricks wait-account)
+          echo "$account" >> "$GITHUB_ENV"
+          export "${account?}"
+          # チームを消して、同じ名前で作り直したとき。前のグループが残っていると、新しいグループを使えない。
+          uv run alzkit databricks remove-gone-groups "$INSTANCE" --account "$TF_VAR_databricks_account_id"
+          if [ "$step" = first ]; then first databricks_workspace_network_option.this; fi
+          databricks wait-workspace
+          # 前の回に、作った直後の読み取りだけを断られたもの。作り直さずに使う（alzkit.databricks.tainted）。
+          databricks tainted | xargs -r -d '\n' -n 1 terraform untaint -lock-timeout=30m
+
+      # plan のジョブの後に実環境が変わっているかもしれない。ここで作り直した plan を検査し、それを適用する。
+      - name: Plan
+        working-directory: stacks/${{ inputs.stack }}
+        run: |
+          args=(-lock-timeout=30m -out="$RUNNER_TEMP/tfplan")
+          if [ "$MODE" = destroy ]; then args+=(-destroy); fi
+          set +e
+          # 落ちた理由を、ジョブの結果（注釈）にも書く。ポータルが、基盤の画面に出す。
+          # 作ったばかりの Databricks は、断られたり通ったりする。断られたときだけ、やり直す（src/alzkit/reapply.py）。
+          uv run alzkit ci reapply -- terraform plan "${args[@]}" 2> "$RUNNER_TEMP/plan.err"
+          code=$?
+          set -e
+          cat "$RUNNER_TEMP/plan.err" >&2
+          if [ "$code" != 0 ]; then
+            uv run alzkit ci annotate-terraform "$RUNNER_TEMP/plan.err" \
+              --title "${STACK}${INSTANCE:+ ${INSTANCE}} の plan" || true
+            exit "$code"
+          fi
+          terraform show -json "$RUNNER_TEMP/tfplan" > "$RUNNER_TEMP/tfplan.json"
+
+      - name: Plan checks
+        run: |
+          args=(--plan-json "$RUNNER_TEMP/tfplan.json" --stack "$STACK" --instance "$INSTANCE")
+          if [ "$MODE" = destroy ]; then args+=(--destroy); fi
+          uv run pytest tests/plan "${args[@]}"
+
+      # ポータルのスタックだけ。新しいリビジョンが起動のときに読むので、apply の前に置く。
+      - name: Download the release
+        if: inputs.release != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/release
+
+      - name: Put the release in storage
+        if: inputs.release != ''
+        run: uv run alzkit ci release upload "$TF_VAR_release" "$RUNNER_TEMP/release/release.tar.gz"
+
+      # AMBA のポリシーが作ったアラートのルールを消す。利用者のリソースグループに置かれたものは、
+      # 割り当てを外しても、スタックを消しても残るため（ADR-0044）。amba を無効にしたときは残りを、
+      # 基盤の削除では、management スタックを消す前に、すべて。amba が有効なら、何もしない。
+      - name: Clean up AMBA alert rules
+        if: inputs.stack == 'management'
+        run: |
+          args=()
+          if [ "$MODE" = destroy ]; then args+=(--destroy); fi
+          uv run alzkit amba cleanup "${args[@]}"
+
+      # VM Insights と変更履歴を無効にしたとき、ポリシーが仮想マシンに作った、基盤のデータ収集ルールへの
+      # 関連付けを消す（残るとログが集まり続け、費用がかかる）。基盤の削除では、management スタックを消す前に、すべて。
+      # データ収集ルールを消す apply より前に行う。
+      - name: Clean up VM monitoring associations
+        if: inputs.stack == 'management'
+        run: |
+          args=()
+          if [ "$MODE" = destroy ]; then args+=(--destroy); fi
+          uv run alzkit vm-monitoring cleanup "${args[@]}"
+
+      # DDoS 保護プランは、関連付いた VNet があると消せない。プランを外すときと基盤の削除では、
+      # 先にハブの VNet を外す（払い出しの VNet は、上の detach のジョブが外す）。ほかのときは何もしない。
+      - name: Detach hub networks
+        if: inputs.stack == 'connectivity'
+        run: |
+          args=()
+          if [ "$MODE" = destroy ]; then args+=(--destroy); fi
+          uv run alzkit detach connectivity "${args[@]}"
+
+      # 書き出し先のコンテナーは、保持の設定があると消せないので、先に外す。ロックした設定は、だれにも消せない。
+      # そのときは、書き出し先を残したまま進む（locked が true になり、下の Apply を飛ばす）。
+      - name: Release the log archive
+        id: archive
+        if: inputs.stack == 'log-archive' && inputs.mode == 'destroy'
+        run: uv run alzkit leftovers before "$STACK" --github-output
+
+      # 平日だけ動かすデータの容量は、止まっていると、チームの追加も、大きさの変更も断る（ADR-0054）。
+      # 要るときだけ、適用の前に動かし、終わったら（失敗しても）止める。
+      - name: Wake the data capacity
+        id: capacity
+        if: inputs.stack == 'landing-zones' && inputs.mode == 'apply'
+        run: uv run alzkit capacity wake "$INSTANCE" --plan-json "$RUNNER_TEMP/tfplan.json" --github-output
+
+      - name: Apply
+        if: steps.archive.outputs.locked != 'true'
+        working-directory: stacks/${{ inputs.stack }}
+        run: |
+          # 待てば通る失敗（作った直後のものがまだ読めない、作ったばかりの Databricks に断られた）は、続きからやり直す
+          # （src/alzkit/reapply.py）。途中まで進んだ plan は、もう使えないので、作り直し、同じ検査を通す。
+          # shellcheck disable=SC2317,SC2329 # 下の bash -c から呼ぶ
+          again() {
+            args=(-lock-timeout=30m -out="$RUNNER_TEMP/tfplan")
+            checks=(--plan-json "$RUNNER_TEMP/tfplan.json" --stack "$STACK" --instance "$INSTANCE")
+            if [ "$MODE" = destroy ]; then args+=(-destroy); checks+=(--destroy); fi
+            # 作った直後の読み取りだけを断られたものは、作り直さずに使う。
+            terraform state pull | uv run alzkit databricks tainted "$INSTANCE" |
+              xargs -r -d '\n' -n 1 terraform untaint -lock-timeout=30m &&
+              terraform plan "${args[@]}" &&
+              terraform show -json "$RUNNER_TEMP/tfplan" > "$RUNNER_TEMP/tfplan.json" &&
+              (cd "$GITHUB_WORKSPACE" && uv run pytest tests/plan "${checks[@]}") &&
+              terraform apply -lock-timeout=30m "$RUNNER_TEMP/tfplan"
+          }
+          export -f again
+          set +e
+          # 落ちた理由を、ジョブの結果（注釈）にも書く。ポータルが、基盤の画面と、申請の画面に出す。
+          uv run alzkit ci reapply --again "bash -c again" -- \
+            terraform apply -lock-timeout=30m "$RUNNER_TEMP/tfplan" 2> "$RUNNER_TEMP/apply.err"
+          code=$?
+          set -e
+          cat "$RUNNER_TEMP/apply.err" >&2
+          if [ "$code" != 0 ]; then
+            uv run alzkit ci annotate-terraform "$RUNNER_TEMP/apply.err" \
+              --title "${STACK}${INSTANCE:+ ${INSTANCE}} の適用" || true
+          fi
+          exit "$code"
+
+      - name: Put the data capacity back to sleep
+        if: always() && steps.capacity.outputs.woken != ''
+        env:
+          WOKEN: ${{ steps.capacity.outputs.woken }}
+        run: uv run alzkit capacity sleep "$WOKEN"
+
+      # Defender for Cloud が有料のプランの間に自分で作ったものと、払い出しのタグ。スタックを消しても残る。
+      # 払い出しは、基盤を残したまま取り消したときも片付ける。取り消していなければ、何もしない。
+      - name: Clean up what the destroy leaves behind
+        if: inputs.mode == 'destroy' || inputs.stack == 'landing-zones'
+        run: |
+          args=()
+          if [ "$MODE" = destroy ]; then args+=(--destroy); fi
+          uv run alzkit leftovers after "$STACK" --instance "$INSTANCE" "${args[@]}"
+
+      # Databricks の通信の決まりは、会社のアカウントにあり、一式だけを外しても、払い出しごと消しても残る。
+      # ワークスペースがまだあれば、何もしない。
+      - name: Clean up the network rules of Databricks
+        if: env.TF_VAR_databricks_account_id != ''
+        working-directory: stacks/${{ inputs.stack }}
+        run: |
+          terraform state pull |
+            uv run alzkit databricks remove-policies "$INSTANCE" --account "$TF_VAR_databricks_account_id"
+
+      # 割り当てより前からあるリソース（サブスクリプションそのものを含む）を、修復タスクで直す。
+      - name: Remediate
+        if: inputs.remediate && inputs.mode == 'apply'
+        run: uv run alzkit policy remediate
+
+  spec:
+    name: Live spec
+    needs: [plan, apply]
+    # apply が成功したとき、または差分がなく apply を飛ばしたときに、デプロイ済みのスタックを確かめる。
+    # 手放すジョブが失敗して apply を飛ばしたときは、確かめない（設定どおりになっていない）。
+    if: >-
+      !cancelled() && !failure() && inputs.mode == 'apply' && needs.plan.result == 'success' &&
+      (needs.apply.result == 'success' ||
+       (needs.apply.result == 'skipped' && needs.plan.outputs.deployed == 'true'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: plan
+    permissions:
+      contents: read # リポジトリを読む
+      id-token: write # Azure へ OIDC でサインインする
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Set up tools
+        uses: $/.github/actions/setup
+
+      - name: Sign-in settings
+        run: uv run alzkit ci env >> "$GITHUB_ENV"
+
+      - name: Find the live spec
+        id: spec
+        run: echo "file=tests/spec/test_${STACK//-/_}.py" >> "$GITHUB_OUTPUT"
+
+      # 払い出しのスタックでは、その払い出しだけを確かめる（--instance）。
+      - name: Live spec
+        uses: $/.github/actions/live-spec
+        with:
+          arguments: >-
+            --instance=${{ inputs.instance }}
+            tests/spec/test_tenant.py ${{ steps.spec.outputs.file }}
