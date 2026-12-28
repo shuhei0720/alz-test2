@@ -10,6 +10,7 @@
 root_id: alz
 root_display_name: Azure Landing Zones
 tenant_id: 8917ed35-ff3e-44ac-b72e-fdbd3ed3a7ff
+new_subscriptions: true
 subscriptions:
   management: 141debad-49d2-4d91-9ab9-49fe544212ba
   connectivity: c0a9ada8-0940-4ebd-8521-781ee70a9840
